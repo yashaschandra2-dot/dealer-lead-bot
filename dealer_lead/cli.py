@@ -36,6 +36,29 @@ class RunResult:
     log: list = field(default_factory=list)
 
 
+BLOCK_RE = re.compile(r"just a moment|attention required|access denied|access to this page has been denied|"
+                      r"request blocked|request unsuccessful|are you a robot|pardon our interruption|"
+                      r"^forbidden|403 forbidden|bot detection|security check", re.I)
+
+
+class SiteBlocked(Exception):
+    pass
+
+
+def _check_blocked(page) -> None:
+    """Raise SiteBlocked if the page is a bot-protection wall. Real browsers often
+    pass such interstitials automatically within a few seconds, so wait briefly first."""
+    for _ in range(8):
+        try:
+            title = (page.title() or "").strip()
+        except Exception:
+            title = ""
+        if not BLOCK_RE.search(title):
+            return
+        page.wait_for_timeout(1000)
+    raise SiteBlocked(title)
+
+
 def _goto(page, url: str, timeout_ms: int = 45000) -> None:
     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     try:
@@ -43,6 +66,7 @@ def _goto(page, url: str, timeout_ms: int = 45000) -> None:
     except Exception:
         pass
     page.wait_for_timeout(800)
+    _check_blocked(page)
     forms.dismiss_overlays(page)
 
 
@@ -51,7 +75,7 @@ def _is_error_page(page) -> bool:
         t = (page.title() or "").lower()
     except Exception:
         t = ""
-    return bool(re.search(r"404|not found|page cannot|error|access denied|forbidden", t))
+    return bool(re.search(r"\b404\b|page not found|not found|page cannot be found|server error|^error\b", t))
 
 
 def run_one(browser, url: str, contact: Contact, out_dir: Path, submit: bool, max_vdps: int,
@@ -88,18 +112,16 @@ def run_one(browser, url: str, contact: Contact, out_dir: Path, submit: bool, ma
         _goto(page, url)
         shot(page, "01_home")
         home = page.url
-        title = (page.title() or "").lower()
-        if re.search(r"just a moment|attention required|access denied|request blocked|are you a robot", title):
-            res.evidence = f"blocked by bot protection on homepage ('{title[:60]}'); retry with --headed --channel chrome"
-            return res
 
         # 2. new inventory
         res.stage = "inventory"
         vdps: list[str] = []
-        for inv in navigator.inventory_candidates(page, home)[:8]:
+        for inv in navigator.inventory_candidates(page, home)[:6]:
             log(f"trying inventory page {inv}")
             try:
                 _goto(page, inv)
+            except SiteBlocked:
+                raise
             except Exception as e:
                 log(f"  failed to load: {str(e).splitlines()[0][:100]}")
                 continue
@@ -124,6 +146,8 @@ def run_one(browser, url: str, contact: Contact, out_dir: Path, submit: bool, ma
             log(f"opening vehicle {vdp}")
             try:
                 _goto(page, vdp)
+            except SiteBlocked:
+                raise
             except Exception as e:
                 log(f"  failed to load: {str(e).splitlines()[0][:100]}")
                 continue
@@ -156,7 +180,7 @@ def run_one(browser, url: str, contact: Contact, out_dir: Path, submit: bool, ma
                 res.stage = "submit"
                 return res
             res.stage = "submit"
-            sr = forms.submit_and_confirm(page, form, log)
+            sr = forms.submit_and_confirm(page, form, log, contact_ref=contact)
             page.wait_for_timeout(500)
             shot(page, "05_after_submit")
             res.status, res.evidence = sr.status, sr.evidence
@@ -171,6 +195,11 @@ def run_one(browser, url: str, contact: Contact, out_dir: Path, submit: bool, ma
             return res
         if not res.evidence:
             res.evidence = "no usable inquiry form found on the vehicle pages tried"
+        return res
+    except SiteBlocked as e:
+        res.evidence = f"blocked by bot protection on {res.stage} page ('{str(e)[:60]}'); site refuses automated browsers"
+        log(res.evidence)
+        shot(page, "99_blocked")
         return res
     except Exception as e:
         res.evidence = f"error at stage {res.stage}: {str(e).splitlines()[0][:200]}"
@@ -197,7 +226,10 @@ def main(argv=None) -> int:
     ap.add_argument("--message", default=Contact.message)
     ap.add_argument("--dry-run", action="store_true", help="find and fill the form but do not submit")
     ap.add_argument("--headed", action="store_true", help="show the browser window")
-    ap.add_argument("--channel", default=None, help="browser channel, e.g. 'chrome' to use installed Chrome")
+    ap.add_argument("--channel", default=None,
+                    help="optional: use an installed browser instead of the bundled one ('chrome' or 'msedge')")
+    ap.add_argument("--no-retry-headed", action="store_true",
+                    help="don't retry a blocked site in a visible browser window")
     ap.add_argument("--max-vehicles", type=int, default=3, help="vehicle pages to try per site (default 3)")
     ap.add_argument("--out", default="results", help="output folder for screenshots and JSON")
     ap.add_argument("-q", "--quiet", action="store_true")
@@ -215,22 +247,52 @@ def main(argv=None) -> int:
 
     results: list[RunResult] = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not a.headed, channel=a.channel)
+        # Default: Playwright's bundled Chromium in "new headless" mode (the full
+        # browser, not the stripped headless shell) - works on any machine after
+        # `playwright install chromium`, no Chrome/Edge needed.
+        def launch(headed: bool):
+            return p.chromium.launch(headless=not headed, channel=a.channel or "chromium")
+
+        browser = launch(a.headed)
+        headed_browser = browser if a.headed else None
         for u in urls:
             print(f"\n=== {u}", flush=True)
             r = run_one(browser, u, contact, out_dir, submit=not a.dry_run,
                         max_vdps=a.max_vehicles, verbose=not a.quiet)
+            if r.evidence.startswith("blocked by bot protection") and not a.headed and not a.no_retry_headed:
+                # Some sites refuse headless browsers outright. Retry once with a
+                # visible window (still fully automatic, no manual steps).
+                print("  homepage refused the headless browser; retrying with a visible browser window", flush=True)
+                if headed_browser is None:
+                    headed_browser = launch(True)
+                r = run_one(headed_browser, u, contact, out_dir, submit=not a.dry_run,
+                            max_vdps=a.max_vehicles, verbose=not a.quiet)
+                r.log.insert(0, "retried in headed mode after headless was blocked")
             results.append(r)
             print(f"--> {r.status}: {r.evidence}  ({r.seconds}s)", flush=True)
             (out_dir / "results.json").write_text(json.dumps([asdict(x) for x in results], indent=2))
+        if headed_browser is not None and headed_browser is not browser:
+            headed_browser.close()
         browser.close()
+
+    # Markdown summary, ready to paste into the README's "What I tested" section
+    md = ["| Site | Result | Vehicle page | Evidence |", "|---|---|---|---|"]
+    for r in results:
+        site = urlparse(r.url).hostname or r.url
+        veh = f"[link]({r.vehicle_url})" if r.vehicle_url else ""
+        md.append(f"| {site} | {r.status} | {veh} | {r.evidence.replace('|', '/')[:140]} |")
+    (out_dir / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
     print("\n" + "=" * 100)
     print(f"{'STATUS':<22}{'SITE':<40}EVIDENCE")
     for r in results:
         print(f"{r.status:<22}{(urlparse(r.url).hostname or r.url)[:38]:<40}{r.evidence[:90]}")
-    ok = sum(r.status == "CONFIRMED" for r in results)
-    print(f"\nConfirmed {ok}/{len(results)}. Details: {out_dir / 'results.json'}")
+    if a.dry_run:
+        ok = sum(r.status == "FILLED_NOT_SUBMITTED" for r in results)
+        print(f"\nDry run: form found and filled on {ok}/{len(results)} sites. Details: {out_dir / 'results.json'}  Table: {out_dir / 'summary.md'}")
+    else:
+        ok = sum(r.status == "CONFIRMED" for r in results)
+        print(f"\nConfirmed {ok}/{len(results)}. Details: {out_dir / 'results.json'}  Table: {out_dir / 'summary.md'}")
     return 0 if ok == len(results) else 1
 
 

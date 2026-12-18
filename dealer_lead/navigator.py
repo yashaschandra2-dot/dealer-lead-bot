@@ -121,6 +121,9 @@ def score_vdp_link(link: dict, inv_url: str) -> float:
         return -99
     p = urlparse(href)
     path = p.path.lower()
+    # never pick used / certified vehicles
+    if re.search(r"(^|[/_+-])(used|pre-?owned|certified|cpo)([/_+-]|$)", path) or re.search(r"(type|condition)=(used|cpo)", p.query.lower()):
+        return -99
     s = 0.0
     if VIN_RE.search(p.path) or VIN_RE.search(p.query):
         s += 6
@@ -239,7 +242,32 @@ def _vdp_links(page, inv_url: str) -> list[str]:
     return sorted(scored, key=lambda u: -scored[u])
 
 
-def get_vehicles(page, inv_url: str, log, timeout_s: float = 20) -> list[str]:
+def model_subinventory_links(page, inv_url: str) -> list[str]:
+    """Inventory pages that are a grid of models link to per-model inventory pages
+    (e.g. /inventory/new/toyota/camry). Return those, most specific first."""
+    try:
+        links = page.evaluate(js.COLLECT_LINKS, None)
+    except Exception:
+        return []
+    base = urlparse(inv_url)
+    base_path = base.path.rstrip("/").lower()
+    out = []
+    for l in links:
+        h = l["href"].split("#")[0]
+        if not h.startswith("http") or not _same_site(h, inv_url):
+            continue
+        u = urlparse(h)
+        path = u.path.rstrip("/").lower()
+        if re.search(r"used|pre-?owned|certified|cpo", path + "?" + u.query.lower()):
+            continue
+        if base_path and path.startswith(base_path + "/") and path != base_path:
+            out.append(h)
+        elif re.search(r"(model|series|md)=", u.query.lower()) and re.search(r"new", path + u.query.lower()):
+            out.append(h)
+    return list(dict.fromkeys(out))[:3]
+
+
+def get_vehicles(page, inv_url: str, log, timeout_s: float = 15) -> list[str]:
     """Poll the inventory page for vehicles. Tries, in order each second:
     VDP <a href> links, clickable vehicle cards (SPA), and after a few seconds
     a model-picker tile to drill into (once)."""
@@ -264,6 +292,18 @@ def get_vehicles(page, inv_url: str, log, timeout_s: float = 20) -> list[str]:
             except Exception:
                 has_models = False
             if has_models and drill_into_model(page, log):
+                drilled = True
+                deadline = time.time() + timeout_s
+                start = time.time()
+                continue
+            subs = model_subinventory_links(page, inv_url)
+            if subs:
+                log(f"model grid: opening {subs[0]}")
+                try:
+                    page.goto(subs[0], wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
                 drilled = True
                 deadline = time.time() + timeout_s
                 start = time.time()

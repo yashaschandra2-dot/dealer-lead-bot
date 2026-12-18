@@ -190,7 +190,92 @@ F = {
     "/inventory": SPA, "/inventory/search": SPA, "/inventory/details": SPA,
 }
 
-SITES = {"A": A, "B": B, "C": C, "D": D, "E": E, "F": F}
+# ------------------------------------------------------------------ site G
+# space.auto-like (Napleton): inputs identified only by a visible label
+# element (no name/id/placeholder/type=email), no <form> tag, a consent box
+# whose text mentions marketing, and a two-step flow: "Agree & Continue" then
+# a question box + "Submit".
+G = {
+    "/": page("Napleton Downtown Hyundai", """<a href="/cars/">145 in stock</a>
+<h2>New Hyundai</h2><a href="/cars/new/">Shop Now</a><h2>Pre-Owned</h2><a href="/cars/used/">Shop Now</a>
+<footer><a href="/cars/new/">New Inventory</a><a href="/cars/used/">Pre-Owned Inventory</a></footer>
+<div class="cookie" id="ck">We use cookies. <button onclick="ck.remove()">Reject</button><button onclick="ck.remove()">Accept All</button></div>"""),
+    "/cars/new/": page("New", "".join(
+        f'<div class="vehicle-card"><a href="/vehicle/new-2026-hyundai-venue-sel-kmhrc8a34tu46787{i}/">2026 Hyundai Venue SEL</a> $23,066</div>'
+        for i in range(3))),
+    "/vehicle/*": page("New 2026 Hyundai Venue SEL", """<h1>2026 Hyundai Venue SEL</h1>
+<button>GET PRE-APPROVED INSTANTLY</button><button id="ask">Ask a Question \ue900</button><button>Value My Trade</button>
+<div id="panel" class="modal"></div>
+<script>
+ask.onclick=()=>{panel.style.display='block';panel.innerHTML=`<div class="lead-panel"><div class="step1">
+ <p>Tell us about yourself.</p>
+ <div><div class="lbl">First Name</div><input class="in"></div><div><div class="lbl">Last Name</div><input class="in"></div>
+ <div><div class="lbl">Email</div><input class="in"></div><div><div class="lbl">Phone</div><input class="in"></div>
+ <label><input type="checkbox" id="tc"> By clicking 'Agree &amp; Continue', I authorize the dealer to contact me ... for marketing and transactional purposes.</label>
+ </div><div role="button" id="next" style="cursor:pointer">Agree &amp; Continue</div><p class="err" id="err"></p></div>`;
+ next.onclick=()=>{const v=[...panel.querySelectorAll('.in')].map(i=>i.value);
+   if(!v[0]||!v[1]||!/@/.test(v[2])||!tc.checked){err.textContent='Please complete all fields and accept the terms';return}
+   panel.innerHTML=`<div class="lead-panel"><p>What would you like to know?</p><textarea aria-label="Your question"></textarea>
+   <button id="send">Submit</button></div>`;
+   send.onclick=async()=>{await fetch('/lead',{method:'POST',body:JSON.stringify({v,q:panel.querySelector('textarea').value})});
+     panel.innerHTML='<p>Thanks! Your inquiry has been received.</p>'}}}
+</script>"""),
+}
+
+# ------------------------------------------------------------------ site H
+# Inventory page is a model grid linking to per-model inventory pages; a used
+# vehicle is listed first; the VDP's "Check Availability" opens a third-party
+# lead widget rendered inside an open SHADOW ROOT (label-only fields).
+H = {
+    "/": page("Downtown Honda", '<nav><a href="/inventory/new">New Inventory</a><a href="/inventory/used">Used</a></nav>'),
+    "/inventory/new": page("New Inventory", """<h1>Shop New</h1>
+<a href="/inventory/new/honda/civic"><h3>Civic</h3><p>12 in stock</p></a><a href="/inventory/new/honda/cr-v"><h3>CR-V</h3><p>9 in stock</p></a>"""),
+    "/inventory/new/honda/civic": page("New Civic", """
+<div class="vehicle-card"><a href="/viewdetails/used/1fadp3k23gl231082/2016-ford-focus-hatchback">2016 Ford Focus</a> $9,995</div>
+<div class="vehicle-card"><a href="/viewdetails/new/2hgfe2f52sh512345/2026-honda-civic-sedan">2026 Honda Civic Sedan</a> MSRP $25,045</div>"""),
+    "/viewdetails/used/*": page("USED", "<h1>Used car - wrong page</h1>"),
+    "/viewdetails/new/*": page("2026 Honda Civic", """<h1>2026 Honda Civic Sedan</h1>
+<button id="ca">Check Availability</button><a href="/contact/">Contact Us</a><lead-widget id="lw"></lead-widget>
+<script>
+ca.onclick=()=>setTimeout(()=>{const r=lw.attachShadow({mode:'open'});
+ r.innerHTML=`<style>.box{position:fixed;top:40px;right:20px;width:360px;background:#fff;border:1px solid #000;padding:12px;z-index:2000}</style>
+ <div class="box"><p>Tell us about yourself.</p>
+ <div><span>First Name</span><input class="i"></div><div><span>Last Name</span><input class="i"></div>
+ <div><span>Email</span><input class="i"></div><div><span>Phone</span><input class="i"></div>
+ <button id="go">Check Availability</button></div>`;
+ r.getElementById('go').onclick=async()=>{const v=[...r.querySelectorAll('.i')].map(i=>i.value);
+   if(!/@/.test(v[2])) return;
+   await fetch('/lead',{method:'POST',body:JSON.stringify(v)});
+   r.querySelector('.box').innerHTML='<p>Thank you! We will confirm availability shortly.</p>'}},1500)
+</script>"""),
+    "/contact/": page("Contact", "<form><input type=email name=email><input name=name><input name=phone><button>Send</button></form>"),
+}
+
+# ------------------------------------------------------------------ site I
+# Homepage is fine but the inventory page shows a bot-protection wall to
+# headless browsers (served by the handler based on the User-Agent).
+I = {
+    "/": page("Blocked Motors", '<a href="/new-vehicles/">New Vehicles</a>'),
+    "/new-vehicles/": page("New", '<a href="/inventory/new-2026-kia-k5-gt-5xxg64j20tg123456/">2026 Kia K5</a>'),
+}
+
+# ------------------------------------------------------------------ site J
+# "Request Pricing Details" CTA; the form closes on submit and the only
+# confirmation is a toast that disappears after 0.6 s.
+J = {
+    "/": page("Westmont Toyota", '<a href="/searchnew.aspx">New Vehicles</a>'),
+    "/searchnew.aspx": page("New", '<a href="/new-Westmont-2027-Toyota-Corolla-LE-5YFB4MDE1VP544448">2027 Toyota Corolla LE</a>'),
+    "/new-Westmont-*": page("2027 Corolla", """<h1>2027 Toyota Corolla LE</h1>
+<button>15 Second Trade Value</button><button id="rp">Request Pricing Details</button>
+<div class="modal" id="m"><form id="f"><input name="FirstName" placeholder="First Name" required><input name="LastName" placeholder="Last Name" required>
+<input name="Email" type="email" placeholder="Email" required><input name="Phone" type="tel" placeholder="Phone"><button type="submit">Send</button></form></div>
+<script>rp.onclick=()=>m.style.display='block';
+f.onsubmit=async e=>{e.preventDefault();await fetch('/lead',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(f)))});
+ m.style.display='none';const t=document.createElement('div');t.className='toast';t.textContent="You're all set! A sales consultant will reach out.";
+ document.body.appendChild(t);setTimeout(()=>t.remove(),600)}</script>"""),
+}
+
+SITES = {"A": A, "B": B, "C": C, "D": D, "E": E, "F": F, "G": G, "H": H, "I": I, "J": J}
 
 
 def _lookup(site: dict, path: str) -> str | None:
@@ -221,6 +306,8 @@ def make_handler(name: str):
 
         def do_GET(self):
             path = self.path.split("?")[0]
+            if name == "I" and path != "/" and "Headless" in (self.headers.get("User-Agent") or ""):
+                return self._send(403, page("Access Denied", "<h1>Access Denied</h1>"))
             html = _lookup(site, path)
             if html is None:
                 return self._send(404, page("404 Not Found", "<h1>Page not found</h1>"))

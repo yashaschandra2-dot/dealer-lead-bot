@@ -2,16 +2,35 @@
 
 VISIBLE_FN = r"""
 const __vis = (el) => {
-  if (!el) return false;
+  if (!el || !el.getBoundingClientRect) return false;
   const r = el.getBoundingClientRect();
   const s = getComputedStyle(el);
   return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' &&
          s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05;
 };
+// --- shadow-DOM aware helpers (many lead widgets render inside open shadow roots)
+const __qsa = (root, sel) => {
+  const out = Array.from(root.querySelectorAll(sel));
+  const walk = (r) => r.querySelectorAll('*').forEach(e => {
+    if (e.shadowRoot) { e.shadowRoot.querySelectorAll(sel).forEach(x => out.push(x)); walk(e.shadowRoot); }
+  });
+  walk(root);
+  return out;
+};
+const __q = (root, sel) => __qsa(root, sel)[0] || null;
+const __rootOf = (e) => (e && e.getRootNode) ? e.getRootNode() : document;
+const __parent = (e) => {
+  if (!e) return null;
+  if (e.parentElement) return e.parentElement;
+  const r = __rootOf(e);
+  return (r && r.host) ? r.host : null;
+};
+const __closest = (e, sel) => { while (e) { if (e.matches && e.matches(sel)) return e; e = __parent(e); } return null; };
+const __byAttr = (a, v) => __q(document, `[${a}="${v}"]`);
 """
 
 COLLECT_LINKS = VISIBLE_FN + r"""
-() => Array.from(document.querySelectorAll('a[href]')).map(a => {
+() => Array.from(__qsa(document, 'a[href]')).map(a => {
   let ctx = '';
   const card = a.closest('article, li, [class*="vehicle" i], [class*="card" i], [class*="result" i], [class*="item" i]');
   if (card) ctx = (card.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
@@ -30,29 +49,44 @@ COLLECT_LINKS = VISIBLE_FN + r"""
 # visible email input. Tags each with data-dlb-form so Python can address it.
 SCAN_FORMS = VISIBLE_FN + r"""
 (prefix) => {
-  document.querySelectorAll('[data-dlb-form]').forEach(e => e.removeAttribute('data-dlb-form'));
+  __qsa(document, '[data-dlb-form]').forEach(e => e.removeAttribute('data-dlb-form'));
   const emailSel = 'input[type=email], input[name*=email i], input[id*=email i], ' +
                    'input[placeholder*=email i], input[autocomplete=email], input[aria-label*=email i]';
-  const emails = Array.from(document.querySelectorAll(emailSel)).filter(__vis);
+  // email fields identified by attributes OR by their visible label text
+  const nearText = (f) => {
+    let t = '';
+    if (f.id) { const l = __rootOf(f).querySelector(`label[for="${CSS.escape(f.id)}"]`); if (l) t += ' ' + l.innerText; }
+    const pl = __closest(f, 'label'); if (pl) t += ' ' + pl.innerText;
+    const p = f.previousElementSibling; if (p && p.innerText && p.innerText.length < 40) t += ' ' + p.innerText;
+    const pp = f.parentElement && f.parentElement.previousElementSibling;
+    if (pp && pp.innerText && pp.innerText.length < 40) t += ' ' + pp.innerText;
+    const par = f.parentElement; if (par && par.innerText && par.innerText.length < 40) t += ' ' + par.innerText;
+    return t;
+  };
+  const emailSet = new Set(Array.from(__qsa(document, emailSel)));
+  __qsa(document, 'input:not([type]), input[type=text]').forEach(f => {
+    if (/e-?mail/i.test(nearText(f))) emailSet.add(f);
+  });
+  const emails = Array.from(emailSet).filter(__vis);
   const out = []; const seen = new Set();
   for (const em of emails) {
-    let c = em.closest('form');
+    let c = __closest(em, 'form');
     if (!c) {
-      c = em.parentElement;
+      c = __parent(em);
       while (c && c !== document.body) {
-        const ins = Array.from(c.querySelectorAll('input, textarea, select')).filter(__vis);
-        const btn = c.querySelector('button, input[type=submit], [role=button]');
+        const ins = Array.from(__qsa(c, 'input, textarea, select')).filter(__vis);
+        const btn = __q(c, 'button, input[type=submit], [role=button]');
         if (ins.length >= 3 && btn) break;
-        c = c.parentElement;
+        c = __parent(c);
       }
     }
     if (!c || c === document.body || seen.has(c)) continue;
     seen.add(c);
     const id = prefix + out.length;
     c.setAttribute('data-dlb-form', id);
-    const fields = Array.from(c.querySelectorAll('input, textarea, select'))
+    const fields = Array.from(__qsa(c, 'input, textarea, select'))
       .filter(f => __vis(f) && !['hidden', 'submit', 'button', 'image', 'reset'].includes((f.type || '').toLowerCase()));
-    const q = (s) => !!c.querySelector(s);
+    const q = (s) => !!__q(c, s);
     out.push({
       id,
       nFields: fields.length,
@@ -72,17 +106,17 @@ SCAN_FORMS = VISIBLE_FN + r"""
 # Describes every fillable field inside a tagged container.
 DESCRIBE_FIELDS = VISIBLE_FN + r"""
 (formId) => {
-  const c = document.querySelector(`[data-dlb-form="${formId}"]`);
+  const c = __byAttr('data-dlb-form', formId);
   if (!c) return [];
   const labelFor = (f) => {
     let t = '';
-    if (f.id) { const l = document.querySelector(`label[for="${CSS.escape(f.id)}"]`); if (l) t += ' ' + l.innerText; }
-    const pl = f.closest('label'); if (pl) t += ' ' + pl.innerText;
+    if (f.id) { const l = __rootOf(f).querySelector(`label[for="${CSS.escape(f.id)}"]`); if (l) t += ' ' + l.innerText; }
+    const pl = __closest(f, 'label'); if (pl) t += ' ' + pl.innerText;
     const lb = f.getAttribute('aria-labelledby');
-    if (lb) lb.split(/\s+/).forEach(i => { const e = document.getElementById(i); if (e) t += ' ' + e.innerText; });
+    if (lb) lb.split(/\s+/).forEach(i => { const e = (__rootOf(f).getElementById ? __rootOf(f) : document).getElementById(i); if (e) t += ' ' + e.innerText; });
     if (!t.trim()) {
       const ok = (e) => e && c.contains(e) && e.innerText && e.innerText.length < 80 &&
-                        !e.querySelector('input, select, textarea');
+                        !__q(e, 'input, select, textarea');
       const p = f.previousElementSibling;
       if (ok(p)) t += ' ' + p.innerText;
       else if (f.parentElement && f.parentElement !== c) {
@@ -92,13 +126,13 @@ DESCRIBE_FIELDS = VISIBLE_FN + r"""
     }
     return t.replace(/\s+/g, ' ').trim().slice(0, 200);
   };
-  const fields = Array.from(c.querySelectorAll('input, textarea, select'));
+  const fields = Array.from(__qsa(c, 'input, textarea, select'));
   const out = [];
   fields.forEach((f, i) => {
     const type = (f.type || f.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'password'].includes(type)) return;
     if (f.disabled || f.readOnly) return;
-    const visible = __vis(f) || ((type === 'checkbox' || type === 'radio') && __vis(f.closest('label') || f.parentElement));
+    const visible = __vis(f) || ((type === 'checkbox' || type === 'radio') && __vis(__closest(f, 'label') || f.parentElement));
     if (!visible) return;
     f.setAttribute('data-dlb-field', formId + '-' + i);
     out.push({
@@ -114,6 +148,7 @@ DESCRIBE_FIELDS = VISIBLE_FN + r"""
       required: f.required || f.getAttribute('aria-required') === 'true' || /\*/.test(labelFor(f)),
       value: f.value || '',
       checked: !!f.checked,
+      done: f.hasAttribute('data-dlb-done'),
       options: f.tagName === 'SELECT' ? Array.from(f.options).map(o => ({value: o.value, text: o.text.trim(), disabled: o.disabled})) : [],
     });
   });
@@ -123,9 +158,9 @@ DESCRIBE_FIELDS = VISIBLE_FN + r"""
 
 FIND_SUBMIT = VISIBLE_FN + r"""
 (formId) => {
-  const c = document.querySelector(`[data-dlb-form="${formId}"]`);
+  const c = __byAttr('data-dlb-form', formId);
   if (!c) return null;
-  const cands = Array.from(c.querySelectorAll('button, input[type=submit], input[type=button], [role=button], a.btn, a[class*=submit i]')).filter(__vis);
+  const cands = Array.from(__qsa(c, 'button, input[type=submit], input[type=button], [role=button], a.btn, a[class*=submit i]')).filter(__vis);
   const txt = (b) => ((b.innerText || b.value || b.getAttribute('aria-label') || '') + '').trim().toLowerCase();
   const bad = /close|cancel|back|previous|reset|clear|dismiss|×|✕/;
   let best = null, bestScore = -1;
@@ -146,13 +181,13 @@ FIND_SUBMIT = VISIBLE_FN + r"""
 
 FORM_ERRORS = VISIBLE_FN + r"""
 (formId) => {
-  const c = document.querySelector(`[data-dlb-form="${formId}"]`);
+  const c = __byAttr('data-dlb-form', formId);
   if (!c) return {exists: false, visible: false, errors: []};
   const errs = new Set();
-  c.querySelectorAll('[aria-invalid=true], :invalid').forEach(f => {
+  __qsa(c, '[aria-invalid=true], :invalid').forEach(f => {
     if (__vis(f) && f.tagName !== 'FORM' && f.tagName !== 'FIELDSET') errs.add('invalid: ' + (f.name || f.id || f.placeholder || f.type));
   });
-  c.querySelectorAll('[class*=error i], [class*=invalid i], [role=alert]').forEach(e => {
+  __qsa(c, '[class*=error i], [class*=invalid i], [role=alert]').forEach(e => {
     const t = (e.innerText || '').trim();
     if (__vis(e) && t && t.length < 160) errs.add(t);
   });
@@ -164,7 +199,7 @@ FORM_ERRORS = VISIBLE_FN + r"""
 DISMISS_OVERLAYS = VISIBLE_FN + r"""
 () => {
   let clicked = 0;
-  const overlays = Array.from(document.querySelectorAll('body *')).filter(e => {
+  const overlays = Array.from(__qsa(document, 'body *')).filter(e => {
     const s = getComputedStyle(e);
     return (s.position === 'fixed' || s.position === 'sticky') && __vis(e) && parseInt(s.zIndex || '0') >= 10;
   }).slice(0, 60);
@@ -195,15 +230,16 @@ DISMISS_OVERLAYS = VISIBLE_FN + r"""
 # Finds call-to-action buttons/links on a VDP that typically open a lead form.
 FIND_CTAS = VISIBLE_FN + r"""
 (prefix) => {
-  document.querySelectorAll('[data-dlb-cta]').forEach(e => e.removeAttribute('data-dlb-cta'));
+  __qsa(document, '[data-dlb-cta]').forEach(e => e.removeAttribute('data-dlb-cta'));
   const tiers = [
     /(check|confirm|request|verify) (vehicle )?availability|is (it|this) (still )?available|availability/i,
-    /e-?price|get (today'?s |our best |your |the best |a )?price|unlock|request (a )?(quote|price)|get (a )?quote|best price|price alert/i,
-    /request (more )?info|more info|get info|ask (a )?question|i'?m interested|contact us|contact dealer|email (us|dealer)|inquire|send (a )?message|get details/i,
+    /e-?price|get (today'?s |our best |your |the best |a )?price|unlock|request (a )?(quote|price|pricing)|pricing details|get pricing|get (a )?quote|best price|price alert/i,
+    /request (more )?info|more info|get info|ask (a )?question|i'?m interested|email (us|dealer)|inquire|send (a )?message|get details|text (us|dealer)? ?about|have a question/i,
     /schedule (a )?test drive|test drive/i,
+    /contact (us|dealer|seller)|get in touch/i,
   ];
-  const bad = /trade|finance|credit|apply|pre-?qual|payment|calculat|chat|text us|call|directions|share|print|save|compare|window sticker|carfax|login|sign in|value your/i;
-  const els = Array.from(document.querySelectorAll('a, button, [role=button], input[type=button]')).filter(__vis);
+  const bad = /trade|finance|credit|apply|pre-?qual|payment|calculat|chat|call|directions|share|print|save|compare|window sticker|carfax|login|sign in|value your|hyundai test drive program/i;
+  const els = Array.from(__qsa(document, 'a, button, [role=button], input[type=button]')).filter(__vis);
   const out = [];
   els.forEach((e) => {
     const t = ((e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '') + '').replace(/\s+/g, ' ').trim();
@@ -220,11 +256,20 @@ FIND_CTAS = VISIBLE_FN + r"""
 """
 
 CAPTCHA_PRESENT = VISIBLE_FN + r"""
-() => Array.from(document.querySelectorAll('iframe')).some(f =>
+() => Array.from(__qsa(document, 'iframe')).some(f =>
   /recaptcha\/api2\/bframe|hcaptcha.com.*challenge|challenges.cloudflare/.test(f.src || '') && __vis(f))
 """
 
-BODY_TEXT = "() => (document.body ? document.body.innerText : '')"
+BODY_TEXT = VISIBLE_FN + r"""
+() => {
+  let t = document.body ? document.body.innerText : '';
+  const walk = (r) => r.querySelectorAll('*').forEach(e => {
+    if (e.shadowRoot) { Array.from(e.shadowRoot.children).forEach(c => { t += '\n' + (c.innerText || ''); }); walk(e.shadowRoot); }
+  });
+  walk(document);
+  return t;
+}
+"""
 
 
 def _wrap(snippet: str) -> str:
@@ -241,19 +286,20 @@ FORM_ERRORS = _wrap(FORM_ERRORS)
 DISMISS_OVERLAYS = _wrap(DISMISS_OVERLAYS)
 FIND_CTAS = _wrap(FIND_CTAS)
 CAPTCHA_PRESENT = _wrap(CAPTCHA_PRESENT)
+BODY_TEXT = _wrap(BODY_TEXT)
 
 
 # Clickable vehicle cards / model tiles that are not <a href> (SPA platforms).
 FIND_CLICK_TARGETS = _wrap(VISIBLE_FN + r"""
 (mode) => {
-  document.querySelectorAll('[data-dlb-click]').forEach(e => e.removeAttribute('data-dlb-click'));
+  __qsa(document, '[data-dlb-click]').forEach(e => e.removeAttribute('data-dlb-click'));
   const YEAR = /\b(19[89]\d|20[0-3]\d)\b/;
   const VIN = /\b[A-HJ-NPR-Z0-9]{17}\b/;
   const sel = '[role=link], [role=button], [onclick], a:not([href]), a[href^="javascript"], a[href="#"], button, div, article, li, h2, h3, h4';
   const bad = /used|pre-?owned|certified|trade|financ|credit|compare|save|share|print|filter|sort|clear|close|login|sign in|chat|call|directions|lease|payment|disclosure|accessor|learn (about|more)/i;
   const out = [];
   const seen = new Set();
-  for (const e of document.querySelectorAll(sel)) {
+  for (const e of __qsa(document, sel)) {
     if (!__vis(e)) continue;
     const style = getComputedStyle(e);
     const clickable = e.matches('[role=link], [role=button], [onclick], a, button') || style.cursor === 'pointer';
@@ -286,3 +332,65 @@ FIND_CLICK_TARGETS = _wrap(VISIBLE_FN + r"""
   return out.slice(0, 6);
 }
 """)
+
+
+# Visible forms/containers with empty text inputs or textareas and a button
+# (used to detect the next step of a multi-step form).
+SCAN_STEP_FORMS = _wrap(VISIBLE_FN + r"""
+(prefix) => {
+  const out = [];
+  const conts = Array.from(__qsa(document, 'form, [role=dialog], [class*=modal i], [class*=form i]')).filter(__vis);
+  for (const c of conts) {
+    if (c.hasAttribute('data-dlb-form')) continue;
+    const empties = Array.from(__qsa(c, 'textarea, input[type=text], input:not([type]), input[type=tel], input[type=email]'))
+      .filter(f => __vis(f) && !f.value);
+    const btn = __q(c, 'button, input[type=submit], [role=button]');
+    if (!empties.length || !btn || empties.length > 8) continue;
+    if (/search|newsletter|subscribe/i.test(c.innerText || '')) continue;
+    const id = prefix + out.length;
+    c.setAttribute('data-dlb-form', id);
+    out.push({id});
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+""")
+
+
+MARK_DONE = _wrap(r"""
+(formId) => {
+  const c = __byAttr('data-dlb-form', formId);
+  if (!c) return 0;
+  const fs = __qsa(c, 'input, textarea, select');
+  fs.forEach(f => f.setAttribute('data-dlb-done', '1'));
+  return fs.length;
+}
+""")
+
+
+# Records text of nodes added after submit (catches toasts / messages that
+# appear only briefly). Installed right before the submit click.
+INSTALL_WATCHER = r"""
+() => {
+  window.__dlbAdded = [];
+  try {
+    if (window.__dlbObs) window.__dlbObs.disconnect();
+    window.__dlbObs = new MutationObserver(ms => {
+      for (const m of ms) {
+        m.addedNodes.forEach(n => {
+          const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t && t.length < 400) window.__dlbAdded.push(t);
+        });
+        if (m.type === 'characterData' && m.target.textContent) {
+          const t = m.target.textContent.trim();
+          if (t && t.length < 400) window.__dlbAdded.push(t);
+        }
+      }
+    });
+    window.__dlbObs.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+  } catch (e) {}
+  return true;
+}
+"""
+
+ADDED_TEXT = "() => (window.__dlbAdded || []).join('\\n')"

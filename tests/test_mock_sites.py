@@ -17,12 +17,12 @@ URLS = mock_sites.start_all(base_port=8801)
 @pytest.fixture(scope="module")
 def browser():
     with sync_playwright() as p:
-        b = p.chromium.launch()
+        b = p.chromium.launch(channel="chromium")
         yield b
         b.close()
 
 
-@pytest.mark.parametrize("site", list(mock_sites.SITES))
+@pytest.mark.parametrize("site", [k for k in mock_sites.SITES if k != "I"])
 def test_site_end_to_end(browser, site, tmp_path):
     before = len(mock_sites.SUBMISSIONS)
     r = run_one(browser, URLS[site], Contact(), tmp_path, submit=True, max_vdps=3, verbose=False)
@@ -32,6 +32,21 @@ def test_site_end_to_end(browser, site, tmp_path):
     body = new[0]["body"]
     assert "testlead" in body and ("Test Lead" in body or ("Test" in body and "Lead" in body))
     assert "newsletter" not in new[0]["path"] and "subscribe" not in new[0]["path"]
+
+
+def test_used_vehicle_never_chosen_and_contact_page_avoided(browser, tmp_path):
+    before = len(mock_sites.SUBMISSIONS)
+    r = run_one(browser, URLS["H"], Contact(), tmp_path, submit=True, max_vdps=3, verbose=False)
+    assert r.status == "CONFIRMED", "\n".join(r.log)
+    assert "/viewdetails/new/" in r.vehicle_url
+    new = mock_sites.SUBMISSIONS[before:]
+    assert len(new) == 1 and new[0]["path"] == "/lead"
+
+
+def test_block_on_inner_page_is_reported(browser, tmp_path):
+    r = run_one(browser, URLS["I"], Contact(), tmp_path, submit=True, max_vdps=3, verbose=False)
+    assert r.status == "FAILED"
+    assert r.evidence.startswith("blocked by bot protection on inventory page"), r.evidence
 
 
 def test_dry_run_does_not_submit(browser, tmp_path):

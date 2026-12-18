@@ -14,12 +14,14 @@ POS_FORM = re.compile(r"availab|price|quote|question|interested|contact|inquir|r
                       r"message|comments|test drive|vehicle|e-?price", re.I)
 
 CONFIRM_RE = re.compile(
-    r"thank you|thanks( for| so much|!)|we('ve| have) received|has been (received|sent|submitted)|"
-    r"(was|were) (successfully )?(received|sent|submitted)|successfully (sent|submitted)|"
+    r"thank you|thanks( for| so much|!|,)|we('ve| have) received|has been (received|sent|submitted)|"
+    r"(was|were) (successfully )?(received|sent|submitted)|successfully (sent|submitted|received)|"
     r"submission (received|successful|complete)|request (has been |was )?(received|sent|submitted)|"
-    r"we('ll| will) (be in touch|contact you|get back|reach out|respond)|"
-    r"(someone|a representative|our team|a member of our team) will (be in touch|contact you|reach out|get back)|"
-    r"message (has been |was )?sent|inquiry (has been |was )?(received|sent|submitted)|lead (has been )?submitted",
+    r"we('ll| will) (be in touch|contact you|get back|reach out|respond|follow up|be contacting)|"
+    r"(someone|a representative|our team|a member of our team|a specialist|we) will (be in touch|contact you|reach out|get back|follow up)|"
+    r"message (has been |was )?sent|inquiry (has been |was )?(received|sent|submitted)|lead (has been )?submitted|"
+    r"you'?re all set|all set!|got your (request|message|info)|received your (request|message|inquiry|info)|"
+    r"request sent|appreciate your (interest|inquiry)|success(fully)?!",
     re.I)
 
 
@@ -64,7 +66,10 @@ def _score_form(m: dict) -> float:
     s = float(min(m["nFields"], 8))
     if m["nFields"] < 2:
         s -= 10                      # email-only → newsletter
-    s += 3 * m["hasName"] + 2 * m["hasPhone"] + 1.5 * m["hasTextarea"]
+    low = m["text"].lower()
+    has_name = m["hasName"] or bool(re.search(r"\b(first|last|full|your)?\s?name\b", low))
+    has_phone = m["hasPhone"] or "phone" in low
+    s += 3 * has_name + 2 * has_phone + 1.5 * m["hasTextarea"]
     if POS_FORM.search(text):
         s += 3
     if NEG_FORM.search(text):
@@ -114,6 +119,14 @@ def _scroll_through(page) -> None:
         pass
 
 
+def _same_vehicle(vdp_url: str, url: str) -> bool:
+    """A CTA may open a vehicle-specific page (e.g. /eprice?vin=...). Accept it only
+    if it still identifies the same vehicle; generic /contact pages are rejected."""
+    from .navigator import VIN_RE
+    m = VIN_RE.search(vdp_url)
+    return bool(m and m.group(0).lower() in url.lower())
+
+
 def locate_form(page, log) -> FormRef | None:
     """Find a lead form on the VDP: inline first, then via CTA buttons."""
     _scroll_through(page)
@@ -144,9 +157,12 @@ def locate_form(page, log) -> FormRef | None:
                 loc.click(timeout=3000, force=True)
             except Exception:
                 continue
-        # modal / iframe / new page may take a moment
-        for _ in range(8):
+        # modal / iframe / third-party widget may take a moment to load
+        for _ in range(12):
             page.wait_for_timeout(700)
+            if page.url != vdp_url and not _same_vehicle(vdp_url, page.url):
+                log(f"  '{c['text']}' left the vehicle page ({page.url[:80]}); going back")
+                break
             forms = scan_forms(page)
             if forms and (not inline_best or forms[0].score >= inline_best.score):
                 log(f"form after clicking '{c['text']}' (score {forms[0].score:.1f})")
@@ -202,13 +218,17 @@ def _classify(f: dict) -> str:
         return "fullname"
     if t in ("date", "datetime-local", "time"):
         return "date"
+    if re.search(r"\bdate\b|preferred day|appointment day", blob):
+        return "datetext"
+    if re.search(r"\btime\b", blob) and t in ("text", ""):
+        return "timetext"
     if t in ("text", "search", "number", "") or f["tag"] == "input":
         return "other"
     return "skip"
 
 
 CONSENT_RE = re.compile(r"consent|agree|terms|privacy|acknowledg|authoriz|tcpa|permission|i understand|accept", re.I)
-OPTIONAL_CB_RE = re.compile(r"subscribe|newsletter|marketing|promotional|special offers", re.I)
+OPTIONAL_CB_RE = re.compile(r"subscribe|newsletter|sign me up", re.I)
 
 
 def _choose_option(f: dict) -> str | None:
@@ -270,6 +290,14 @@ def fill_form(form: FormRef, contact: Contact, log) -> list:
             elif kind == "other":
                 if f["required"] and not f["value"]:
                     val = "Test"
+            elif kind == "datetext":
+                from datetime import date, timedelta
+                d = date.today() + timedelta(days=3)
+                if d.weekday() == 6:
+                    d += timedelta(days=1)
+                val = d.strftime("%m/%d/%Y")
+            elif kind == "timetext":
+                val = "10:00 AM"
             elif kind == "date":
                 if f["required"] and not f["value"]:
                     from datetime import date, timedelta
@@ -314,6 +342,10 @@ def fill_form(form: FormRef, contact: Contact, log) -> list:
                 filled.append(("radio", grp, pick["value"]))
         except Exception as e:
             log(f"could not fill {kind} {f['name'] or f['id']}: {str(e).splitlines()[0][:100]}")
+    try:
+        fr.evaluate(js.MARK_DONE, form.id)
+    except Exception:
+        pass
     return filled
 
 
@@ -360,7 +392,7 @@ def captcha_blocking(page) -> bool:
     return False
 
 
-def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25) -> SubmitResult:
+def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25, contact_ref: Contact | None = None) -> SubmitResult:
     fr = form.frame
     btn_text = fr.evaluate(js.FIND_SUBMIT, form.id)
     posts: list = []
@@ -374,19 +406,28 @@ def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25) -> SubmitRe
 
     page.on("response", on_resp)
     before = _texts(page)
+    for f in page.frames:
+        try:
+            f.evaluate(js.INSTALL_WATCHER)
+        except Exception:
+            pass
     start_url = page.url
-    try:
-        if btn_text is not None:
-            log(f"clicking submit '{btn_text}'")
-            b = fr.locator(f'[data-dlb-submit="{form.id}"]').first
+    def click_submit(form_id: str, btn: str | None) -> str | None:
+        if btn is not None:
+            log(f"clicking submit '{btn}'")
+            b = fr.locator(f'[data-dlb-submit="{form_id}"]').first
             b.scroll_into_view_if_needed(timeout=3000)
             try:
-                b.click(timeout=6000)
+                b.click(timeout=8000)
             except Exception:
                 b.click(timeout=4000, force=True)
         else:
             log("no submit button found; pressing Enter in the email field")
-            fr.locator(f'[data-dlb-form="{form.id}"] input[type=email], [data-dlb-form="{form.id}"] input[name*=email i]').first.press("Enter")
+            fr.locator(f'[data-dlb-form="{form_id}"] input[type=email], [data-dlb-form="{form_id}"] input[name*=email i]').first.press("Enter")
+        return None
+
+    try:
+        click_submit(form.id, btn_text)
     except Exception as e:
         page.remove_listener("response", on_resp)
         return SubmitResult("FAILED", f"submit click failed: {str(e).splitlines()[0][:150]}")
@@ -394,10 +435,12 @@ def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25) -> SubmitRe
     deadline = time.time() + wait_s
     errors: list = []
     gone_since = None
+    steps = 1
+    last_step_at = time.time()
     while time.time() < deadline:
         page.wait_for_timeout(800)
         try:
-            conf = _new_confirmation(before, page)
+            conf = _new_confirmation(before, page) or _added_confirmation(page)
         except Exception:
             conf = None
         if conf:
@@ -406,6 +449,22 @@ def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25) -> SubmitRe
         if page.url != start_url and re.search(r"thank|confirm|success|submitted", page.url, re.I):
             page.remove_listener("response", on_resp)
             return SubmitResult("CONFIRMED", f"redirected to {page.url}", post_requests=posts)
+        # Multi-step forms ("Continue" -> more fields -> "Submit"): if new empty
+        # fields appeared after a step, fill them and continue (max 4 steps).
+        if steps < 4 and time.time() - last_step_at > 2.5 and contact_ref is not None:
+            nxt = _next_step(page, form, contact_ref, log)
+            if nxt is not None:
+                form, fr = nxt, nxt.frame
+                btn2 = fr.evaluate(js.FIND_SUBMIT, form.id)
+                try:
+                    click_submit(form.id, btn2)
+                    steps += 1
+                    last_step_at = time.time()
+                    deadline = max(deadline, time.time() + wait_s)
+                    gone_since = None
+                    continue
+                except Exception as e:
+                    log(f"next-step click failed: {str(e).splitlines()[0][:100]}")
         try:
             st = fr.evaluate(js.FORM_ERRORS, form.id)
         except Exception:
@@ -427,3 +486,53 @@ def submit_and_confirm(page, form: FormRef, log, wait_s: float = 25) -> SubmitRe
     if errors:
         return SubmitResult("FAILED", "validation errors after submit", errors=errors, post_requests=posts)
     return SubmitResult("UNCONFIRMED", "no confirmation message detected", errors=errors, post_requests=posts)
+
+
+def _next_step(page, form: FormRef, contact: Contact, log) -> FormRef | None:
+    """Return a form ref if a further step with empty fillable fields is showing."""
+    candidates = []
+    try:
+        if form.frame.evaluate(js.FORM_ERRORS, form.id)["visible"]:
+            candidates.append(form)
+    except Exception:
+        pass
+    candidates += scan_forms_any(page)
+    for cand in candidates:
+        try:
+            fields = cand.frame.evaluate(js.DESCRIBE_FIELDS, cand.id)
+        except Exception:
+            continue
+        empty = [f for f in fields if f["type"] not in ("checkbox", "radio") and not f["value"] and not f["done"]
+                 and _classify(f) not in ("skip",) and (f["required"] or _classify(f) in ("message", "first", "last", "fullname", "email", "phone", "zip"))]
+        if empty:
+            log(f"multi-step form: filling {len(empty)} new field(s)")
+            fill_form(cand, contact, log)
+            return cand
+    return None
+
+
+def scan_forms_any(page) -> list[FormRef]:
+    """Like scan_forms but also accepts follow-up steps that have no email field
+    (e.g. a step with only a comments box and a Submit button)."""
+    refs = scan_forms(page)
+    for i, fr in enumerate(page.frames):
+        try:
+            metas = fr.evaluate(js.SCAN_STEP_FORMS, f"dlbs{i}_")
+        except Exception:
+            continue
+        for m in metas:
+            refs.append(FormRef(fr, m["id"], m, 1.0))
+    return refs
+
+
+def _added_confirmation(page) -> str | None:
+    """Confirmation text that appeared after submit, even if it has since vanished."""
+    for f in page.frames:
+        try:
+            t = f.evaluate(js.ADDED_TEXT)
+        except Exception:
+            continue
+        for line in t.split("\n"):
+            if CONFIRM_RE.search(line) and len(line) < 300:
+                return line.strip()[:220]
+    return None
